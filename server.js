@@ -1,10 +1,14 @@
 const express = require('express');
 const QRCode = require('qrcode');
 const pino = require('pino');
+const fs = require('fs');
+const path = require('path');
 const {
   default: makeWASocket,
   useMultiFileAuthState,
-  DisconnectReason
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  Browsers
 } = require('@whiskeysockets/baileys');
 
 const app = express();
@@ -12,6 +16,7 @@ app.use(express.json());
 
 const API_KEY = process.env.API_KEY || 'my_secret_wa_key_123';
 const PORT = process.env.PORT || 3000;
+const AUTH_DIR = path.join(__dirname, 'auth_session');
 
 let latestQrDataUrl = null;
 let connectionStatus = 'starting';
@@ -25,6 +30,16 @@ function formatJid(phone) {
   return clean + '@s.whatsapp.net';
 }
 
+function clearAuthSession() {
+  try {
+    if (fs.existsSync(AUTH_DIR)) {
+      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    }
+  } catch (e) {
+    console.error('Auth clear error:', e.message);
+  }
+}
+
 async function startWhatsApp() {
   if (isStarting) return;
   isStarting = true;
@@ -33,12 +48,20 @@ async function startWhatsApp() {
     connectionStatus = 'starting';
     lastError = null;
 
-    const { state, saveCreds } = await useMultiFileAuthState('./auth_session');
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    let version;
+    try {
+      const latest = await fetchLatestBaileysVersion();
+      version = latest.version;
+    } catch (_) {
+      version = undefined;
+    }
 
     sock = makeWASocket({
+      ...(version ? { version } : {}),
       auth: state,
       logger: pino({ level: 'silent' }),
-      browser: ['AutoCRM', 'Chrome', '1.0.0'],
+      browser: Browsers.ubuntu('Chrome'),
       connectTimeoutMs: 60000,
       defaultQueryTimeoutMs: 60000
     });
@@ -74,6 +97,11 @@ async function startWhatsApp() {
         connectionStatus = 'disconnected';
         console.log('WhatsApp closed:', lastError);
 
+        if (statusCode === DisconnectReason.connectionFailure || statusCode === 405) {
+          clearAuthSession();
+          latestQrDataUrl = null;
+        }
+
         if (statusCode !== DisconnectReason.loggedOut) {
           setTimeout(() => {
             isStarting = false;
@@ -81,6 +109,7 @@ async function startWhatsApp() {
           }, 3000);
           return;
         } else {
+          clearAuthSession();
           latestQrDataUrl = null;
           connectionStatus = 'logged_out';
         }
