@@ -16,18 +16,23 @@ app.use(express.json());
 
 const API_KEY = process.env.API_KEY || 'my_secret_wa_key_123';
 const PORT = process.env.PORT || 3000;
-const AUTH_DIR = path.join(__dirname, 'auth_session');
+const AUTH_DIR = process.env.AUTH_DIR || path.join(__dirname, 'auth_session');
 
 let latestQrDataUrl = null;
 let connectionStatus = 'starting';
 let lastError = null;
 let sock = null;
 let isStarting = false;
+let reconnectTimer = null;
 
-function formatJid(phone) {
-  let clean = String(phone || '').replace(/[^0-9]/g, '');
-  if (clean.length === 10) clean = '91' + clean;
-  return clean + '@s.whatsapp.net';
+function ensureAuthDir() {
+  try {
+    if (!fs.existsSync(AUTH_DIR)) {
+      fs.mkdirSync(AUTH_DIR, { recursive: true });
+    }
+  } catch (e) {
+    console.error('Auth dir create error:', e.message);
+  }
 }
 
 function clearAuthSession() {
@@ -35,9 +40,36 @@ function clearAuthSession() {
     if (fs.existsSync(AUTH_DIR)) {
       fs.rmSync(AUTH_DIR, { recursive: true, force: true });
     }
+    ensureAuthDir();
   } catch (e) {
     console.error('Auth clear error:', e.message);
   }
+}
+
+function formatJid(phone) {
+  let clean = String(phone || '').replace(/[^0-9]/g, '');
+  if (clean.length === 10) clean = '91' + clean;
+  return clean + '@s.whatsapp.net';
+}
+
+function scheduleReconnect(delayMs = 3500) {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startWhatsApp();
+  }, delayMs);
+}
+
+function cleanupOldSocket() {
+  if (!sock) return;
+  try {
+    sock.ev.removeAllListeners('connection.update');
+    sock.ev.removeAllListeners('creds.update');
+    if (sock.ws && typeof sock.ws.close === 'function') {
+      sock.ws.close();
+    }
+  } catch (_) {}
+  sock = null;
 }
 
 async function startWhatsApp() {
@@ -45,10 +77,12 @@ async function startWhatsApp() {
   isStarting = true;
 
   try {
-    connectionStatus = 'starting';
-    lastError = null;
+    ensureAuthDir();
+    cleanupOldSocket();
 
+    connectionStatus = 'starting';
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+
     let version;
     try {
       const latest = await fetchLatestBaileysVersion();
@@ -57,25 +91,29 @@ async function startWhatsApp() {
       version = undefined;
     }
 
-    sock = makeWASocket({
+    const newSock = makeWASocket({
       ...(version ? { version } : {}),
       auth: state,
       logger: pino({ level: 'silent' }),
       browser: Browsers.ubuntu('Chrome'),
       connectTimeoutMs: 60000,
-      defaultQueryTimeoutMs: 60000
+      defaultQueryTimeoutMs: 60000,
+      keepAliveIntervalMs: 25000,
+      markOnlineOnConnect: false
     });
 
-    sock.ev.on('creds.update', saveCreds);
+    sock = newSock;
 
-    sock.ev.on('connection.update', async (update) => {
+    newSock.ev.on('creds.update', saveCreds);
+
+    newSock.ev.on('connection.update', async (update) => {
+      if (sock !== newSock) return;
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
         try {
           latestQrDataUrl = await QRCode.toDataURL(qr);
           connectionStatus = 'qr_ready';
-          lastError = null;
           console.log('QR ready');
         } catch (qErr) {
           lastError = 'QR render error: ' + qErr.message;
@@ -87,47 +125,44 @@ async function startWhatsApp() {
         latestQrDataUrl = null;
         connectionStatus = 'connected';
         lastError = null;
-        console.log('WhatsApp connected');
+        console.log('WhatsApp connected & session active');
       }
 
       if (connection === 'close') {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const errMsg = lastDisconnect?.error?.message || 'Connection closed';
         lastError = `${statusCode || 'unknown'}: ${errMsg}`;
-        connectionStatus = 'disconnected';
         console.log('WhatsApp closed:', lastError);
 
-        if (statusCode === DisconnectReason.connectionFailure || statusCode === 405) {
+        if (statusCode === DisconnectReason.loggedOut) {
+          connectionStatus = 'logged_out';
           clearAuthSession();
           latestQrDataUrl = null;
+          scheduleReconnect(5000);
+          return;
         }
 
-        if (statusCode !== DisconnectReason.loggedOut) {
-          setTimeout(() => {
-            isStarting = false;
-            startWhatsApp();
-          }, 3000);
-          return;
-        } else {
-          clearAuthSession();
-          latestQrDataUrl = null;
-          connectionStatus = 'logged_out';
-        }
+        // Keep auth_session intact for temporary drops / 405 / network blips
+        connectionStatus = 'disconnected';
+        scheduleReconnect(4000);
       }
     });
   } catch (err) {
     lastError = 'Start error: ' + err.message;
     connectionStatus = 'disconnected';
     console.error(lastError);
-    setTimeout(() => {
-      isStarting = false;
-      startWhatsApp();
-    }, 4000);
-    return;
+    scheduleReconnect(5000);
+  } finally {
+    isStarting = false;
   }
-
-  isStarting = false;
 }
+
+// Periodic health check so a silent drop gets reconnected automatically
+setInterval(() => {
+  if (!isStarting && connectionStatus !== 'connected' && connectionStatus !== 'qr_ready') {
+    startWhatsApp();
+  }
+}, 45000);
 
 function checkAuth(req, res, next) {
   if (req.headers['x-api-key'] !== API_KEY) {
@@ -152,13 +187,14 @@ app.get('/status', checkAuth, (req, res) => {
     ok: connectionStatus === 'connected',
     status: connectionStatus,
     hasQr: Boolean(latestQrDataUrl),
-    error: lastError
+    error: lastError,
+    authDir: AUTH_DIR
   });
 });
 
 app.post('/send-text', checkAuth, async (req, res) => {
   try {
-    if (connectionStatus !== 'connected') {
+    if (connectionStatus !== 'connected' || !sock) {
       return res.status(400).json({ ok: false, error: 'WhatsApp not connected (' + connectionStatus + ')' });
     }
     const { phone, message } = req.body;
@@ -171,7 +207,7 @@ app.post('/send-text', checkAuth, async (req, res) => {
 
 app.post('/send-image', checkAuth, async (req, res) => {
   try {
-    if (connectionStatus !== 'connected') {
+    if (connectionStatus !== 'connected' || !sock) {
       return res.status(400).json({ ok: false, error: 'WhatsApp not connected (' + connectionStatus + ')' });
     }
     const { phone, imageUrl, caption } = req.body;
