@@ -312,3 +312,24 @@ app.listen(PORT, () => {
   console.log('WA Bridge running on port', PORT);
   startWhatsApp();
 });
+async function callBridge(payload) {
+  const res = await fetch(CPANEL_AUTH_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': API_KEY
+    },
+    body: JSON.stringify({ ...payload, session_id: SESSION_ID, api_key: API_KEY })
+  });
+  const text = await res.text();
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch (_) {
+    throw new Error(`Invalid bridge response (${res.status}): ${text.slice(0, 120)}`);
+  }
+  if (!res.ok || !json.ok) {
+    throw new Error(json.error || `Bridge HTTP ${res.status}`);
+  }
+  return json;
+}
