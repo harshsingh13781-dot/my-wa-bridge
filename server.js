@@ -1,7 +1,6 @@
 const express = require('express');
 const QRCode = require('qrcode');
 const pino = require('pino');
-const mysql = require('mysql2/promise');
 const {
   default: makeWASocket,
   DisconnectReason,
@@ -17,20 +16,7 @@ app.use(express.json());
 const API_KEY = process.env.API_KEY || 'my_secret_wa_key_123';
 const PORT = process.env.PORT || 3000;
 const SESSION_ID = process.env.WA_SESSION_ID || 'default';
-
-const DB_CONFIG = {
-  host: process.env.DB_HOST || 'xo.india.ke',
-  port: Number(process.env.DB_PORT || 3306),
-  user: process.env.DB_USER || 'genwin22_data',
-  password: process.env.DB_PASSWORD || 'genwin22_data',
-  database: process.env.DB_NAME || 'genwin22_data',
-  waitForConnections: true,
-  connectionLimit: 6,
-  queueLimit: 0,
-  connectTimeout: 15000
-};
-
-const pool = mysql.createPool(DB_CONFIG);
+const CPANEL_AUTH_URL = process.env.CPANEL_AUTH_URL || 'https://data.genwin2.info/wa_auth_bridge.php';
 
 let latestQrDataUrl = null;
 let connectionStatus = 'starting';
@@ -39,53 +25,59 @@ let sock = null;
 let isStarting = false;
 let reconnectTimer = null;
 
-async function ensureAuthTable() {
-  await pool.execute(`
-    CREATE TABLE IF NOT EXISTS \`wa_baileys_auth\` (
-      \`session_id\` varchar(64) NOT NULL DEFAULT 'default',
-      \`key_name\` varchar(191) NOT NULL,
-      \`key_value\` longtext NOT NULL,
-      \`updated_at\` timestamp DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-      PRIMARY KEY (\`session_id\`, \`key_name\`)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-  `);
+async function callBridge(payload) {
+  const res = await fetch(CPANEL_AUTH_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': API_KEY
+    },
+    body: JSON.stringify({ ...payload, session_id: SESSION_ID })
+  });
+  const text = await res.text();
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch (_) {
+    throw new Error(`Invalid bridge response (${res.status}): ${text.slice(0, 120)}`);
+  }
+  if (!res.ok || !json.ok) {
+    throw new Error(json.error || `Bridge HTTP ${res.status}`);
+  }
+  return json;
 }
 
 async function readAuthRow(keyName) {
-  const [rows] = await pool.execute(
-    'SELECT `key_value` FROM `wa_baileys_auth` WHERE `session_id` = ? AND `key_name` = ? LIMIT 1',
-    [SESSION_ID, keyName]
-  );
-  if (!rows.length || !rows[0].key_value) return null;
-  return JSON.parse(rows[0].key_value, BufferJSON.reviver);
+  const data = await callBridge({ action: 'get', key_name: keyName });
+  if (!data.value) return null;
+  return JSON.parse(data.value, BufferJSON.reviver);
+}
+
+async function readManyAuthRows(keyNames) {
+  if (!keyNames.length) return {};
+  const data = await callBridge({ action: 'get_many', key_names: keyNames });
+  const items = data.items || {};
+  const parsed = {};
+  for (const k of Object.keys(items)) {
+    if (items[k]) parsed[k] = JSON.parse(items[k], BufferJSON.reviver);
+  }
+  return parsed;
 }
 
 async function writeAuthRow(keyName, valueObj) {
   const serialized = JSON.stringify(valueObj, BufferJSON.replacer);
-  await pool.execute(
-    `INSERT INTO \`wa_baileys_auth\` (\`session_id\`, \`key_name\`, \`key_value\`)
-     VALUES (?, ?, ?)
-     ON DUPLICATE KEY UPDATE \`key_value\` = VALUES(\`key_value\`)`,
-    [SESSION_ID, keyName, serialized]
-  );
+  await callBridge({ action: 'set', key_name: keyName, key_value: serialized });
 }
 
 async function deleteAuthRow(keyName) {
-  await pool.execute(
-    'DELETE FROM `wa_baileys_auth` WHERE `session_id` = ? AND `key_name` = ?',
-    [SESSION_ID, keyName]
-  );
+  await callBridge({ action: 'delete', key_name: keyName });
 }
 
 async function clearDbSession() {
-  await pool.execute(
-    'DELETE FROM `wa_baileys_auth` WHERE `session_id` = ?',
-    [SESSION_ID]
-  );
+  await callBridge({ action: 'clear_session' });
 }
 
-async function useMySqlAuthState() {
-  await ensureAuthTable();
+async function useCpanelDbAuthState() {
   const creds = (await readAuthRow('creds')) || initAuthCreds();
 
   return {
@@ -93,27 +85,31 @@ async function useMySqlAuthState() {
       creds,
       keys: {
         get: async (type, ids) => {
-          const data = {};
+          const mapKeys = ids.map((id) => `${type}-${id}`);
+          const rows = await readManyAuthRows(mapKeys);
+          const result = {};
           for (const id of ids) {
-            const val = await readAuthRow(`${type}-${id}`);
-            if (val) {
-              data[id] = val;
-            }
+            const val = rows[`${type}-${id}`];
+            if (val) result[id] = val;
           }
-          return data;
+          return result;
         },
         set: async (data) => {
+          const batch = {};
           for (const category of Object.keys(data || {})) {
             const entries = data[category] || {};
             for (const id of Object.keys(entries)) {
               const keyName = `${category}-${id}`;
               const value = entries[id];
               if (value) {
-                await writeAuthRow(keyName, value);
+                batch[keyName] = JSON.stringify(value, BufferJSON.replacer);
               } else {
                 await deleteAuthRow(keyName);
               }
             }
+          }
+          if (Object.keys(batch).length > 0) {
+            await callBridge({ action: 'set_many', items: batch });
           }
         }
       }
@@ -158,7 +154,7 @@ async function startWhatsApp() {
     cleanupOldSocket();
     connectionStatus = 'starting';
 
-    const { state, saveCreds } = await useMySqlAuthState();
+    const { state, saveCreds } = await useCpanelDbAuthState();
 
     let version;
     try {
@@ -185,7 +181,7 @@ async function startWhatsApp() {
       try {
         await saveCreds();
       } catch (e) {
-        console.error('Save creds DB error:', e.message);
+        console.error('Save creds bridge error:', e.message);
       }
     });
 
@@ -210,7 +206,7 @@ async function startWhatsApp() {
         try {
           await saveCreds();
         } catch (_) {}
-        console.log('WhatsApp connected & saved in MySQL');
+        console.log('WhatsApp connected & saved in cPanel MySQL');
       }
 
       if (connection === 'close') {
@@ -232,7 +228,7 @@ async function startWhatsApp() {
       }
     });
   } catch (err) {
-    lastError = 'MySQL/Start error: ' + err.message;
+    lastError = 'Bridge/Start error: ' + err.message;
     connectionStatus = 'disconnected';
     console.error(lastError);
     scheduleReconnect(6000);
@@ -257,7 +253,7 @@ function checkAuth(req, res, next) {
 app.get('/qr-page', (req, res) => {
   if (req.query.key !== API_KEY) return res.status(401).send('Invalid Key');
   if (connectionStatus === 'connected') {
-    return res.send('<div style="font-family:sans-serif;text-align:center;padding:20px;color:#10b981;"><h3>✅ WhatsApp Connected!</h3><p>Session MySQL mein safe hai.</p></div>');
+    return res.send('<div style="font-family:sans-serif;text-align:center;padding:20px;color:#10b981;"><h3>✅ WhatsApp Connected!</h3><p>Session cPanel MySQL mein safe hai.</p></div>');
   }
   if (latestQrDataUrl) {
     return res.send(`<div style="font-family:sans-serif;text-align:center;padding:20px;"><h3>Scan WhatsApp QR</h3><img src="${latestQrDataUrl}" style="width:240px;height:240px;border-radius:12px;"/><p>WhatsApp > Linked Devices > Link a Device</p><button onclick="location.reload()" style="margin-top:8px;padding:6px 14px;border-radius:8px;border:1px solid #ccc;cursor:pointer;">Refresh</button></div>`);
@@ -268,10 +264,10 @@ app.get('/qr-page', (req, res) => {
 app.get('/status', checkAuth, async (req, res) => {
   let dbOk = false;
   try {
-    await pool.query('SELECT 1');
-    dbOk = true;
+    const ping = await callBridge({ action: 'ping' });
+    dbOk = Boolean(ping.ok);
   } catch (e) {
-    lastError = 'DB ping failed: ' + e.message;
+    lastError = 'Bridge ping failed: ' + e.message;
   }
   res.json({
     ok: connectionStatus === 'connected',
